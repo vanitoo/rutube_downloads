@@ -51,6 +51,31 @@ class RutubeDownloader:
         with self._cancel_lock:
             return self._cancel_flag
 
+    def _safe_status(
+        self,
+        status_callback: Callable[[int, DownloadStatus, int, str | None], None],
+        index: int,
+        status: DownloadStatus,
+        percent: int,
+        message: str | None,
+    ) -> None:
+        try:
+            status_callback(index, status, percent, message)
+        except Exception:
+            self.logger.exception('Ошибка callback статуса для видео %s', index)
+
+    def _safe_progress(
+        self,
+        progress_callback: Callable[[int, dict, int], None],
+        index: int,
+        data: dict,
+        total: int,
+    ) -> None:
+        try:
+            progress_callback(index, data, total)
+        except Exception:
+            self.logger.exception('Ошибка callback прогресса для видео %s', index)
+
     def get_channel_videos(
         self,
         channel_url: str,
@@ -80,9 +105,17 @@ class RutubeDownloader:
             }
             for future in concurrent.futures.as_completed(futures):
                 if self.is_cancelled():
-                    executor.shutdown(wait=False, cancel_futures=True)
                     break
-                future.result()
+                try:
+                    future.result()
+                except Exception:
+                    self.logger.exception('Непредвиденная ошибка потока загрузки (видео %s)', futures[future])
+            # Видео, которые не успели начаться или зависли без progress-hook, помечаем отменёнными
+            if self.is_cancelled() and status_callback:
+                for future, index in futures.items():
+                    if not future.done():
+                        future.cancel()
+                        self._safe_status(status_callback, index, DownloadStatus.CANCELLED, 0, 'Загрузка отменена')
 
     def _download_one(
         self,
@@ -96,15 +129,15 @@ class RutubeDownloader:
     ) -> None:
         if self.is_cancelled():
             if status_callback:
-                status_callback(index, DownloadStatus.CANCELLED, 0, None)
+                self._safe_status(status_callback, index, DownloadStatus.CANCELLED, 0, None)
             return
         if self.storage.video_exists(channel_folder, metadata):
             if status_callback:
-                status_callback(index, DownloadStatus.SKIPPED, 100, 'Файл уже существует')
+                self._safe_status(status_callback, index, DownloadStatus.SKIPPED, 100, 'Файл уже существует')
             return
 
         if status_callback:
-            status_callback(index, DownloadStatus.DOWNLOADING, 0, None)
+            self._safe_status(status_callback, index, DownloadStatus.DOWNLOADING, 0, None)
 
         filename = channel_folder / metadata.mp4_filename
         state: dict[str, int | None] = {'last_fragment': None, 'last_percent': -1}
@@ -113,7 +146,7 @@ class RutubeDownloader:
             if self.is_cancelled():
                 raise yt_dlp.utils.DownloadCancelled('Загрузка отменена пользователем')
             if progress_callback:
-                progress_callback(index, data, total)
+                self._safe_progress(progress_callback, index, data, total)
             if data.get('status') == 'downloading':
                 fragment_index = data.get('fragment_index')
                 fragment_count = data.get('fragment_count')
@@ -146,19 +179,28 @@ class RutubeDownloader:
             'no_warnings': True,
             'logger': RutubeYTDLogger(self.logger),
             'progress_hooks': [hook],
-            'concurrent_fragment_count': settings.concurrent_fragment_count,
+            'concurrent_fragment_downloads': settings.concurrent_fragment_count,
+            'socket_timeout': 30,
+            'retries': 3,
         }
         try:
             with yt_dlp.YoutubeDL(options) as ydl:
                 ydl.download([metadata.webpage_url])
-            self.storage.save_description(channel_folder, metadata)
-            self.storage.save_thumbnail(channel_folder, metadata)
-            if status_callback:
-                status_callback(index, DownloadStatus.COMPLETED, 100, None)
         except yt_dlp.utils.DownloadCancelled:
             if status_callback:
-                status_callback(index, DownloadStatus.CANCELLED, 0, 'Загрузка отменена')
+                self._safe_status(status_callback, index, DownloadStatus.CANCELLED, 0, 'Загрузка отменена')
+            return
         except Exception as exc:
             self.logger.exception('Ошибка скачивания %s: %s', metadata.title, exc)
             if status_callback:
-                status_callback(index, DownloadStatus.FAILED, 0, str(exc))
+                self._safe_status(status_callback, index, DownloadStatus.FAILED, 0, str(exc))
+            return
+
+        # Файл скачан; ошибки постобработки не должны менять статус загрузки
+        try:
+            self.storage.save_description(channel_folder, metadata)
+            self.storage.save_thumbnail(channel_folder, metadata)
+        except Exception as exc:
+            self.logger.warning('Не удалось сохранить описание/превью для %s: %s', metadata.title, exc)
+        if status_callback:
+            self._safe_status(status_callback, index, DownloadStatus.COMPLETED, 100, None)

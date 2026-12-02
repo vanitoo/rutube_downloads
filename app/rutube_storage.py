@@ -30,7 +30,7 @@ class LocalStorage:
     def save_thumbnail(self, channel_folder: Path, metadata: VideoMetadata) -> None:
         if not metadata.thumbnail_url:
             return
-        response = requests.get(metadata.thumbnail_url, timeout=30)
+        response = requests.get(metadata.thumbnail_url, timeout=30, headers={'User-Agent': 'Mozilla/5.0'})
         response.raise_for_status()
         (channel_folder / metadata.jpg_filename).write_bytes(response.content)
 

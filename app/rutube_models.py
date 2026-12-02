@@ -8,6 +8,13 @@ import re
 
 INVALID_FILENAME_CHARS = r'[\\/*?:"<>|]'
 
+# Поля, которые сохраняются в кэше метаданных и CSV (без лишних данных yt-dlp)
+CACHE_FIELDS = (
+    'id', 'title', 'webpage_url', 'url',
+    'upload_date', 'duration', 'duration_string',
+    'description', 'thumbnail',
+)
+
 
 def sanitize_filename(name: str) -> str:
     sanitized = re.sub(INVALID_FILENAME_CHARS, '_', name or '').strip()

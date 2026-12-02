@@ -12,7 +12,7 @@ from urllib.parse import urljoin, urlsplit
 import requests
 import yt_dlp
 
-from app.rutube_models import ChannelInfo, VideoMetadata, sanitize_filename
+from app.rutube_models import CACHE_FIELDS, ChannelInfo, VideoMetadata, sanitize_filename
 
 class RutubeGateway:
     def __init__(self, logger: logging.Logger):
@@ -29,8 +29,20 @@ class RutubeGateway:
 
     def fetch_metadata_list(self, video_urls: list[str], cache_path: Path) -> list[VideoMetadata]:
         cached: dict[str, dict] = {}
+        cache_needs_rewrite = False
         if cache_path.exists():
-            cached = json.loads(cache_path.read_text(encoding='utf-8'))
+            try:
+                loaded = json.loads(cache_path.read_text(encoding='utf-8'))
+                if isinstance(loaded, dict):
+                    cached = {
+                        k: {field: v[field] for field in CACHE_FIELDS if field in v}
+                        for k, v in loaded.items()
+                        if isinstance(v, dict) and 'id' in v and 'title' in v
+                    }
+                    cache_needs_rewrite = cached != loaded
+            except (json.JSONDecodeError, OSError) as exc:
+                self.logger.warning('Не удалось прочитать кэш метаданных %s: %s', cache_path, exc)
+                cache_needs_rewrite = True
         result: dict[str, dict] = dict(cached)
         updated = False
         total = len(video_urls)
@@ -41,9 +53,9 @@ class RutubeGateway:
             self.logger.info('Получаю метаданные видео %s/%s', index, total)
             info = self._fetch_metadata(url)
             if info:
-                result[video_id] = info
+                result[video_id] = {k: info[k] for k in CACHE_FIELDS if k in info}
                 updated = True
-        if updated or not cache_path.exists():
+        if updated or cache_needs_rewrite or not cache_path.exists():
             cache_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
         return [VideoMetadata.from_raw(result[url.rstrip('/').split('/')[-1]]) for url in video_urls if url.rstrip('/').split('/')[-1] in result]
 
